@@ -131,28 +131,30 @@ class Hyperparameters(NamedTuple):
     lambda_coef: float = 0.01
 
 
-def retrace_targets(q_taken, v, rewards, dones, ratios, gamma, lam):
+def retrace_targets(q_taken, v, rewards, dones, ratios, gamma, lam, *, gate=1.0):
     """Truncated Retrace(λ) Q-targets for time-major ``(T, B)`` arrays.
 
     ``delta_t = r_t + gamma * (1-done_t) * V_{t+1} - Q_t`` and
     ``acc_t = delta_t + gamma * (1-done_t) * c_{t+1} * acc_{t+1}``,
-    where ``c_t = lam * min(1, pi(a_t|s_t) / mu(a_t|s_t))``.
+    where ``c_t = lam * min(1, pi(a_t|s_t) / mu(a_t|s_t)) * gate_t``.
+    The optional gate is in [0, 1] and broadcasts over ``(T, B)``.
     The current residual always has coefficient one. The terminal carry and
     unavailable final bootstrap are zero; callers exclude a look-ahead tail
     from regression. Episode boundaries stop both bootstrapping and traces.
     """
     v_next = jnp.concatenate([v[1:], jnp.zeros_like(v[:1])], axis=0)
     deltas = rewards + (1.0 - dones) * gamma * v_next - q_taken
+    coefficients = lam * jnp.minimum(1.0, ratios) * gate
 
     def scan_fn(carry, x):
         acc_next, c_next = carry
-        delta, done, ratio = x
+        delta, done, coefficient = x
         acc = delta + (1.0 - done) * gamma * c_next * acc_next
-        return (acc, lam * jnp.minimum(1.0, ratio)), acc
+        return (acc, coefficient), acc
 
     _, accs = jax.lax.scan(
         scan_fn, (jnp.zeros_like(deltas[0]), jnp.zeros_like(deltas[0])),
-        (deltas, dones, ratios), reverse=True, unroll=8,
+        (deltas, dones, coefficients), reverse=True, unroll=8,
     )
     return q_taken + accs
 

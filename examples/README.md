@@ -79,6 +79,137 @@ The reference is evaluation-only. The paper's exact reference expectation is
 computed by the paper repository's enumeration script; the runner reports a
 sampled reference evaluation.
 
+## Battleship: fixed-replay diagnostic
+
+See the [server handoff](BATTLESHIP_SERVER_HANDOFF.md) for pilot results,
+the next calibration check, and a one-replay-per-GPU command.
+
+This follow-up keeps the 5×5 board, both policies uniform over legal shots,
+and complete, independent training and held-out episodes fixed. It does
+not change the online runner, train an actor, or use a gap to update memory.
+
+```bash
+# CPU smoke test, not a meaningful comparison
+JAX_PLATFORMS=cpu python examples/battleship_fixed_replay.py \
+  --train-episodes 8 --heldout-episodes 8 --prediction-updates 2 \
+  --critic-updates 2 --batch-size 2 --width 8 \
+  --output-dir outputs/battleship-fixed-smoke
+```
+
+The only memory-training label is the **next shot's hit bit**, read
+before auto-reset, including the terminal shot. There is no hidden-board
+input or supervision. Fit fresh diagnostic readouts and critic pairs to
+four frozen representations: no memory, the full visible shot record
+(a learned readout, not an exact Bayes oracle), the initial GRU, and the
+same GRU trained on next-hit prediction. All heads see the same current
+hit bit, previous action, and legal mask. Heads and replay minibatches
+start identically across representations for each model seed. The replay
+is shared across seeds (`--data-seed` is separate from `--seed`).
+
+By default, probe heads use the package's twin-min bootstrap, Huber regression to
+detached targets, and EMA with rewards divided by 25. Fit a shared λ=0 reference
+and three λ=.85 probes: ordinary, trace-after-previous-hit, and
+trace-after-previous-miss. Gates depend only on the previous shot's
+outcome and cut future residuals, not the current one. The two qualified
+heads are also contrasted directly; this is a proposed diagnostic, not
+an identification guarantee.
+
+`episodes.npz` stores time-major public replay including valid-step
+masks and behavior propensities. `summary.json` reports separate train
+and held-out next-hit and older-shot Brier/NLL, squared gaps in raw
+reward units, per-sample Retrace target RMS error (not a population
+fixed-point residual), and retained one-step TD magnitude and variation
+by probe. Counts are by depth and action, with passes, hits and
+terminal transitions excluding episode starts. Mean forward trace mass includes the
+current step. A small gap with poor support or low retained TD signal
+is inconclusive. The reported behavior return describes the fixed
+replay, not a learned policy. Use a fresh output directory for each run.
+
+To add validation-based checkpoint selection without tuning on the held-out
+episodes:
+
+```bash
+JAX_PLATFORMS=cpu python examples/battleship_fixed_replay.py \
+  --train-episodes 2048 --validation-episodes 512 --heldout-episodes 512 \
+  --data-seed 91741 --num-seeds 3 --output-dir outputs/battleship-fixed-validation
+```
+
+For the joint next-hit predictor and each fresh diagnostic readout, choose the
+lowest validation next-hit Brier among the initial state and up to four
+evenly spaced checks. All optimizer updates use training episodes only;
+the critics keep their fixed update budget and are not selected by their gaps.
+The report records the curves, chosen updates, and the joint predictor's
+Brier separately from the frozen-memory readout's. The three splits use
+independent episodes drawn from the same placement law, not disjoint board
+layouts. The report counts distinct and shared layouts from completed visible
+shot records.
+
+For an exact critic control, add `--prior-json PATH` to the same command and
+use a new output directory. `PATH` is the paper's `figures/data/battleship_bayes.json`;
+the runner uses the placement probabilities, not the heuristic policy returns.
+The exact action values use the posterior given past hits/misses and the uniform
+distribution over the remaining shot order, at the critic's discount. These
+values are evaluation-only. The report adds each probe's RMSE and signed bias
+against that reference and the sampled trace-target error at the exact fixed
+point. At full visible history, all population probes share that fixed point;
+any fitted gap there is calibration error, not a memory discrepancy.
+
+For the FlashSAC-inspired comparison, add `--critic-fit flashsac` to the
+exact-control run, again using a fresh output directory. This ports the RMS
+residual blocks, unit-L2 output features, and 51-atom categorical loss from
+`origin/feat/battleship-b200-sweep` (`2e9857b`). Each twin fits a two-hot
+projection of the same scalar Retrace backup onto `[-1.5, 1.5]` in scaled
+reward units. The backup and gap still use the minimum of the two categorical
+means. The report includes the fraction of scored targets outside the support
+before projection. This changes only the diagnostic critics, not the replay,
+memory training, prediction checkpoint selection, or online learner.
+
+To isolate the bootstrap, add `--mc-warm-start-updates 4000` to the FlashSAC
+exact-control command with a validation split (and a fresh output directory).
+This runs only full-history critics. The two twins fit completed-episode
+discounted returns without bootstrapping. If the final twin mean is within
+4 raw reward units RMSE on validation, each Retrace probe starts from that
+same fitted pair. Min and mean backups share initialization, minibatches,
+EMA and the fixed `--critic-updates` budget. Both arms report both readouts
+so the backup effect isn't confounded with how twins are scored. Validation
+curves and held-out endpoint scores include per-shot signed bias; ignore
+depths with zero support in the shot counts. Exact values are never training
+targets, and the validation check does not select a checkpoint.
+
+To test the resulting gap as a memory diagnostic, add
+`--warm-memory-comparison`. This fits the critics separately on full history,
+the untrained GRU and the next-hit GRU. All three use the same fixed Monte
+Carlo and twin-mean Retrace budgets and paired minibatches. Gap scoring still
+uses the twin minimum for comparability with the earlier runs. The
+full-history warm-start error is reported, not used to select or skip fits.
+Only prediction checkpoints are selected, using validation Brier.
+
+```bash
+prior=/path/to/lambda_paper/figures/data/battleship_bayes.json
+for replay in 91841 91941 92041; do
+  JAX_PLATFORMS=cuda JAX_DEFAULT_MATMUL_PRECISION=highest XLA_PYTHON_CLIENT_PREALLOCATE=false \
+    python examples/battleship_fixed_replay.py \
+    --train-episodes 2048 --validation-episodes 512 --heldout-episodes 512 \
+    --data-seed "$replay" --seed 42 --num-seeds 3 --prior-json "$prior" \
+    --critic-fit flashsac --mc-warm-start-updates 4000 --warm-memory-comparison \
+    --prediction-updates 1000 --critic-updates 1000 \
+    --output-dir "outputs/battleship-warm-memory-$replay"
+done
+```
+
+Compare held-out next-hit Brier and the squared ungated gap (λ=.85 versus
+λ=0) within each replay and model seed. Use each replay's full-history gap
+as a calibration control, not a correction to subtract. The three model
+seeds within a run share the same replay.
+
+Add `--disjoint-layouts` with `--prior-json` and a validation split for an
+unseen-layout prediction test. Unique layouts are shuffled and split 70/15/15
+before collecting replay; within each split, boards are drawn with their
+renormalized placement probabilities. Validation still only selects prediction
+checkpoints. No board layout reaches two splits, and no board tensor reaches
+the learner. Exact critic calibration is reported on the original placement
+law, not on these shifted splits.
+
 ## Minesweeper
 
 ```bash

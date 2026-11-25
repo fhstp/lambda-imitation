@@ -46,7 +46,8 @@ python examples/minesweeper.py --help
 
 See **[examples/README.md](examples/README.md)** for the paper's Battleship
 configurations, the other environments, multi-seed runs, checkpoints, probes
-and sweeps. **[examples/tmaze/README.md](examples/tmaze/README.md)** covers
+and sweeps, and the [fixed-replay Battleship diagnostic](examples/README.md#battleship-fixed-replay-diagnostic).
+**[examples/tmaze/README.md](examples/tmaze/README.md)** covers
 exact detection, finite-data critics, observation-channel controls and audits.
 
 ## Learning objective
