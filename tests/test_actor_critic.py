@@ -8,13 +8,14 @@ import pytest
 from lambda_imitation import EnvSpec, Hyperparameters, create_actor_critic_from_env
 
 
-def agent(*, auxiliary=True, masked=False):
+def agent(*, auxiliary=True, masked=False, task_critic_discrepancy=False):
     hp = Hyperparameters(batch_size=4, online_buffer_size=32,
                          burn_in_length=1, sequence_length=2, lambda_truncation=2)
     state, fns, debug = create_actor_critic_from_env(
         EnvSpec((3,), 2), hp=hp, projection=4, memory_type="gru", memory_hidden_dim=4,
         use_prev_action=True, actor_dims=(), critic_dims=(),
         lambda1_critic_dims=(), lambda2_critic_dims=(), approximate_lambda=auxiliary,
+        task_critic_discrepancy=task_critic_discrepancy,
         mask_fn=(lambda o: o[..., 1:] > 0) if masked else None,
         obs_fn=(lambda o: o[..., :1]) if masked else lambda o: o,
         train_steps=2, seed=2, debug=True)
@@ -40,13 +41,16 @@ def test_auxiliary_regression_is_huber_and_trains_both_twins():
     after, metrics = debug.update_step(state, jax.random.key(3))
     for lam in (0.05, 0.85):
         assert float(metrics[f"lambda{lam}_loss"]) == pytest.approx(19.5)
+    assert float(metrics["ld_loss"]) == pytest.approx(400.0)
     for name in ("lambda1_critic", "lambda2_critic"):
         for branch in getattr(after, name):
             assert any(np.any(np.asarray(x) != 0) for x in jax.tree.leaves(branch))
 
 
-def test_actor_cannot_train_memory_and_discrepancy_cannot_train_heads():
-    state, _, debug = agent()
+@pytest.mark.parametrize("task_critic_discrepancy", [False, True])
+def test_actor_cannot_train_memory_and_discrepancy_cannot_train_heads(task_critic_discrepancy):
+    state, _, debug = agent(auxiliary=not task_critic_discrepancy,
+                            task_critic_discrepancy=task_critic_discrepancy)
     key = jax.random.key(3)
 
     def metric(fe, actor, critic, l1, l2, name):
@@ -54,10 +58,28 @@ def test_actor_cannot_train_memory_and_discrepancy_cannot_train_heads():
 
     actor_grad = jax.grad(lambda fe: metric(fe, *state[1:5], "actor_loss"))(state.feature_extractor)
     assert all(np.all(np.asarray(x) == 0) for x in jax.tree.leaves(actor_grad))
-    grads = jax.grad(lambda fe, l1, l2: metric(fe, state.actor, state.critic, l1, l2, "ld_loss"),
-                     argnums=(0, 1, 2))(state.feature_extractor, state.lambda1_critic, state.lambda2_critic)
+    grads = jax.grad(lambda fe, q, l1, l2: metric(fe, state.actor, q, l1, l2, "ld_loss"),
+                     argnums=(0, 1, 2, 3))(state.feature_extractor, *state[2:5])
     assert any(np.any(np.asarray(x) != 0) for x in jax.tree.leaves(grads[0]))
     assert all(np.all(np.asarray(x) == 0) for x in jax.tree.leaves(grads[1:]))
+
+
+def test_task_discrepancy_uses_lambda2_targets_without_auxiliary_critics():
+    state, _, debug = agent(auxiliary=False, task_critic_discrepancy=True)
+    zero = lambda x: jax.tree.map(jnp.zeros_like, x)
+    info = {**state.online_buffer.info, "terminated": jnp.zeros(32)}
+    state = state._replace(
+        actor_target=zero(state.actor_target), critic=zero(state.critic),
+        critic_target=zero(state.critic_target),
+        online_buffer=state.online_buffer._replace(info=info))
+    after, metrics = debug.update_step(state, jax.random.key(3))
+    assert all(v is None for name, v in after._asdict().items() if name.startswith("lambda"))
+    assert not any(key.startswith("lambda") for key in metrics)
+    # Unit rewards, unit importance ratios, zero Q: two learning steps with
+    # four and three rewards available respectively, including the tail.
+    decay = Hyperparameters().gamma * Hyperparameters().lambda2
+    expected = np.mean([sum(decay**k for k in range(n))**2 for n in (4, 3)])
+    assert float(metrics["ld_loss"]) == pytest.approx(expected)
 
 
 @pytest.mark.parametrize("auxiliary", [False, True])

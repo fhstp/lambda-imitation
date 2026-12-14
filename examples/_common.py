@@ -35,8 +35,9 @@ def build_parser(name, defaults=None):
         description=f"{name}: recurrent actor–critic with Retrace discrepancy.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     g = p.add_argument_group("training")
-    g.add_argument("--method", choices=("ac", "critics", "ld"), default="ld",
-                   help="task critic only, auxiliary regression, or regression + discrepancy")
+    g.add_argument("--method", choices=("ac", "critics", "ld", "task-ld"), default="ld",
+                   help="task critic only, auxiliary regression, regression + discrepancy, "
+                        "or task critic + λ2 target discrepancy without auxiliary heads")
     g.add_argument("--rounds", type=int, default=50, help="total rounds, including on resume")
     g.add_argument("--train-steps", type=int, default=10_000, help="interactions and updates per round")
     g.add_argument("--seed", type=int, default=42, help="first seed; subsequent seeds increment by one")
@@ -146,7 +147,7 @@ def validate_args(parser, args):
         parser.error("require 0 <= lambda1 < lambda2 <= 1")
     if not 0 < args.gamma < 1 or not 0 < args.tau <= 1:
         parser.error("require 0 < gamma < 1 and 0 < tau <= 1")
-    if args.method != "ld":
+    if args.method not in ("ld", "task-ld"):
         args.lambda_coef = 0.0
     window = args.burn_in_length + args.sequence_length + args.lambda_truncation
     if not args.prefill_steps:
@@ -280,9 +281,12 @@ def run(parser, args, build_experiment):
     spec = env_spec_from_gymnax(env, params)
     hp = Hyperparameters(**{k: getattr(args, k) for k in Hyperparameters._fields
                             if k != "lambda_critic_lr"}, lambda_critic_lr=args.critic_lr)
+    task_ld = args.method == "task-ld"
     config = {**config_dict(args), "environment": type(env).__name__,
               "lambda_critic_loss": "huber", "huber_delta": 1.0,
               "reset_memory_each_round": experiment.reset_memory_each_round}
+    if task_ld:
+        config.update(lambda_critic_loss=None, huber_delta=None)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     config_path = args.output_dir / "config.json"
     if config_path.exists() and not args.resume_from:
@@ -294,7 +298,8 @@ def run(parser, args, build_experiment):
             memory_hidden_dim=args.memory_hidden_dim, use_prev_action=True,
             actor_dims=experiment.actor_dims, critic_dims=experiment.critic_dims,
             lambda1_critic_dims=experiment.critic_dims, lambda2_critic_dims=experiment.critic_dims,
-            train_steps=args.train_steps, approximate_lambda=args.method != "ac",
+            train_steps=args.train_steps, approximate_lambda=args.method in ("critics", "ld"),
+            task_critic_discrepancy=task_ld,
             critic_layer_norm=args.critic_layer_norm, obs_fn=experiment.obs_fn,
             mask_fn=experiment.mask_fn, seed=seed)
 

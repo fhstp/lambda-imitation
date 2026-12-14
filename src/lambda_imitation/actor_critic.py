@@ -1,8 +1,9 @@
 """Discrete recurrent actor–critic with auxiliary Retrace discrepancy.
 
 The task critic fits reward-only one-step targets with MSE. Two optional twin
-critics fit Retrace targets with Huber regression (threshold 1). Their squared
-disagreement trains the shared memory, with the auxiliary heads held fixed.
+critics fit Retrace targets with Huber regression (threshold 1). Discrepancy
+trains the shared memory with the prediction heads held fixed. The task-only
+variant compares task Q predictions with Retrace targets from the target task Q.
 The entropy-regularised actor reads a detached task critic. Its gradients stop
 at recurrent memory; the memoryless control still trains its input embedding.
 All training state is immutable; factories return pure, JAX-compatible closures.
@@ -27,16 +28,14 @@ behaviour_key = "behaviour_weight"
 class Head(nnx.Module):
     """MLP with ReLU hidden layers and a linear all-actions output."""
 
-    def __init__(self, feature_dim, hidden_dims, output_dim, *,
-                 layer_norm=False, rngs):
+    def __init__(self, feature_dim, hidden_dims, output_dim, *, layer_norm=False, rngs):
         dims = [feature_dim, *hidden_dims, output_dim]
-        self.layers = _nnx_data([
-            nnx.Linear(dims[i], dims[i + 1], rngs=rngs)
-            for i in range(len(dims) - 1)
-        ])
-        self.norms = _nnx_data([
-            nnx.LayerNorm(d, rngs=rngs) for d in hidden_dims
-        ] if layer_norm else [])
+        self.layers = _nnx_data(
+            [nnx.Linear(dims[i], dims[i + 1], rngs=rngs) for i in range(len(dims) - 1)]
+        )
+        self.norms = _nnx_data(
+            [nnx.LayerNorm(d, rngs=rngs) for d in hidden_dims] if layer_norm else []
+        )
 
     def __call__(self, x):
         for i, layer in enumerate(self.layers[:-1]):
@@ -109,9 +108,9 @@ class Hyperparameters(NamedTuple):
 
     A replay window contains ``burn_in_length + sequence_length +
     lambda_truncation`` observations. Burn-in starts at zero and is detached.
-    The auxiliary losses exclude the look-ahead tail. As in the reported runs,
-    the actor uses the full post-burn-in window; task regression and discrepancy
-    use that window except its last step. The entropy coefficient is fixed.
+    The auxiliary losses and discrepancy exclude the look-ahead tail. The
+    actor uses the full post-burn-in window; task regression uses that window
+    except its last step. The entropy coefficient is fixed.
     """
 
     fe_lr: float = 1e-4
@@ -151,8 +150,11 @@ def retrace_targets(q_taken, v, rewards, dones, ratios, gamma, lam):
         return (acc, lam * jnp.minimum(1.0, ratio)), acc
 
     _, accs = jax.lax.scan(
-        scan_fn, (jnp.zeros_like(deltas[0]), jnp.zeros_like(deltas[0])),
-        (deltas, dones, ratios), reverse=True, unroll=8,
+        scan_fn,
+        (jnp.zeros_like(deltas[0]), jnp.zeros_like(deltas[0])),
+        (deltas, dones, ratios),
+        reverse=True,
+        unroll=8,
     )
     return q_taken + accs
 
@@ -172,6 +174,7 @@ def create_actor_critic(
     lambda1_critic_dims=(256, 256),
     lambda2_critic_dims=(256, 256),
     approximate_lambda=True,
+    task_critic_discrepancy=False,
     use_prev_action=False,
     critic_layer_norm=False,
     obs_fn=lambda obs: obs,
@@ -187,25 +190,44 @@ def create_actor_critic(
 
     Set ``approximate_lambda=False`` for the actor–critic baseline; setting
     ``lambda_coef=0`` instead retains both auxiliary regression losses.
+    With no auxiliary critics, ``task_critic_discrepancy=True`` trains memory
+    by comparing the task critic with its λ₂ Retrace target.
     ``train_unrolled(state, env, env_params, env_state, carry, prev_action, key)``
     returns ``(state, env_state, carry, prev_action, metrics)`` after
     ``train_steps`` collection/update steps. Prefill replay first with
     ``prefill_buffer(state, env, env_params, env_state, n_steps, key)``.
     Gymnax auto-reset handles episode boundaries.
     """
+    if approximate_lambda and task_critic_discrepancy:
+        raise ValueError("task critic discrepancy requires approximate_lambda=False")
     window = params.burn_in_length + params.sequence_length + params.lambda_truncation
     if action_dim < 1 or train_steps < 1 or params.batch_size < 1:
         raise ValueError("action_dim, train_steps and batch_size must be positive")
-    if params.burn_in_length < 0 or params.sequence_length < 1 or params.lambda_truncation < 1:
-        raise ValueError("require nonnegative burn-in and positive sequence and tail lengths")
+    if (
+        params.burn_in_length < 0
+        or params.sequence_length < 1
+        or params.lambda_truncation < 1
+    ):
+        raise ValueError(
+            "require nonnegative burn-in and positive sequence and tail lengths"
+        )
     if params.online_buffer_size <= window:
         raise ValueError("online_buffer_size must exceed the replay window length")
     if not 0 <= params.lambda1 < params.lambda2 <= 1:
         raise ValueError("require 0 <= lambda1 < lambda2 <= 1")
     if not 0 < params.gamma < 1 or not 0 < params.tau <= 1:
         raise ValueError("require 0 < gamma < 1 and 0 < tau <= 1")
-    if min(params.alpha, params.lambda_coef, params.fe_lr, params.actor_lr,
-           params.critic_lr, params.lambda_critic_lr) < 0:
+    if (
+        min(
+            params.alpha,
+            params.lambda_coef,
+            params.fe_lr,
+            params.actor_lr,
+            params.critic_lr,
+            params.lambda_critic_lr,
+        )
+        < 0
+    ):
         raise ValueError("loss coefficients and learning rates must be nonnegative")
     expected_pa = action_dim if use_prev_action else 0
     if getattr(feature_extractor, "prev_action_dim", 0) != expected_pa:
@@ -217,24 +239,42 @@ def create_actor_critic(
             idx = idx[..., 0]
         return jax.nn.one_hot(idx, action_dim, dtype=jnp.float32)
 
-    shapes = {obs_key: tuple(obs_shape), action_key: (1,), reward_key: (),
-              terminated_key: (), behaviour_key: ()}
+    shapes = {
+        obs_key: tuple(obs_shape),
+        action_key: (1,),
+        reward_key: (),
+        terminated_key: (),
+        behaviour_key: (),
+    }
     buffer, buffer_fns = create_buffer(
-        shapes, params.online_buffer_size, params.batch_size,
-        list(shapes), [obs_key],
+        shapes,
+        params.online_buffer_size,
+        params.batch_size,
+        list(shapes),
+        [obs_key],
     )
-    buffer = buffer._replace(info={**buffer.info,
-                                  behaviour_key: jnp.ones_like(buffer.info[behaviour_key])})
+    buffer = buffer._replace(
+        info={**buffer.info, behaviour_key: jnp.ones_like(buffer.info[behaviour_key])}
+    )
     sample_sequences = create_sequence_sample(
-        buffer.size, params.batch_size, window, list(shapes))
+        buffer.size, params.batch_size, window, list(shapes)
+    )
     _, dummy = feature_extractor(
-        feature_extractor.initialize_carry(1), obs_fn(jnp.zeros((1, *obs_shape))))
+        feature_extractor.initialize_carry(1), obs_fn(jnp.zeros((1, *obs_shape)))
+    )
     feature_dim = dummy.shape[-1]
     keys = jax.random.split(key, 7)
 
     def make_head(dims, head_key, layer_norm=False):
-        return nnx.split(Head(feature_dim, dims, action_dim,
-                              layer_norm=layer_norm, rngs=nnx.Rngs(head_key)))
+        return nnx.split(
+            Head(
+                feature_dim,
+                dims,
+                action_dim,
+                layer_norm=layer_norm,
+                rngs=nnx.Rngs(head_key),
+            )
+        )
 
     def make_twin(dims, k1, k2):
         g1, s1 = make_head(dims, k1, critic_layer_norm)
@@ -248,15 +288,24 @@ def create_actor_critic(
     if approximate_lambda:
         l1_graph, l1_state = make_twin(lambda1_critic_dims, keys[3], keys[4])
         l2_graph, l2_state = make_twin(lambda2_critic_dims, keys[5], keys[6])
-    optimizers = tuple(optax.adam(lr) for lr in (
-        params.fe_lr, params.actor_lr, params.critic_lr,
-        params.lambda_critic_lr, params.lambda_critic_lr))
+    optimizers = tuple(
+        optax.adam(lr)
+        for lr in (
+            params.fe_lr,
+            params.actor_lr,
+            params.critic_lr,
+            params.lambda_critic_lr,
+            params.lambda_critic_lr,
+        )
+    )
     networks = (fe_state, actor_state, critic_state, l1_state, l2_state)
-    opt_states = tuple(opt.init(s) if s is not None else None
-                       for opt, s in zip(optimizers, networks))
+    opt_states = tuple(
+        opt.init(s) if s is not None else None for opt, s in zip(optimizers, networks)
+    )
     state = AgentState(*networks, *networks, *opt_states, buffer, jnp.int32(0))
     state = jax.tree.map(
-        lambda x: jnp.asarray(x, dtype=x.dtype) if hasattr(x, "dtype") else x, state)
+        lambda x: jnp.asarray(x, dtype=x.dtype) if hasattr(x, "dtype") else x, state
+    )
 
     def masked_logits(actor, x, mask=None):
         logits = nnx.merge(actor_graph, actor)(x)
@@ -272,8 +321,10 @@ def create_actor_critic(
         return jax.nn.softmax(logits), jax.nn.log_softmax(logits)
 
     def q_values(critic, graph, x):
-        return jnp.stack([nnx.merge(graph.q1, critic.q1)(x),
-                          nnx.merge(graph.q2, critic.q2)(x)], axis=-1)
+        return jnp.stack(
+            [nnx.merge(graph.q1, critic.q1)(x), nnx.merge(graph.q2, critic.q2)(x)],
+            axis=-1,
+        )
 
     def q_both(critic, graph, x, actions):
         q = q_values(critic, graph, x)
@@ -296,16 +347,20 @@ def create_actor_critic(
     def features(agent, obs, carry, prev_action):
         pa = prev_action[None] if prev_action is not None else None
         new_carry, x = nnx.merge(fe_graph, agent.feature_extractor)(
-            carry[None], obs_fn(obs)[None], pa)
+            carry[None], obs_fn(obs)[None], pa
+        )
         return new_carry[0], x
 
     @partial(jax.jit, static_argnames=["deterministic", "return_prob"])
-    def predict(agent, obs, carry, key, deterministic=False, return_prob=False,
-                prev_action=None):
+    def predict(
+        agent, obs, carry, key, deterministic=False, return_prob=False, prev_action=None
+    ):
         new_carry, x = features(agent, obs, carry, prev_action)
         mask = mask_fn(obs) if mask_fn is not None else None
         logits = masked_logits(agent.actor, x, mask)[0]
-        action = jnp.argmax(logits) if deterministic else jax.random.categorical(key, logits)
+        action = (
+            jnp.argmax(logits) if deterministic else jax.random.categorical(key, logits)
+        )
         result = (action.astype(jnp.float32), new_carry)
         return (*result, jax.nn.softmax(logits)[action]) if return_prob else result
 
@@ -314,53 +369,100 @@ def create_actor_critic(
         new_carry, x = features(agent, obs, carry, prev_action)
         mask = mask_fn(obs) if mask_fn is not None else None
         probs, _ = policy(agent.actor, x, mask)
-        return jnp.min(q_values(agent.critic, critic_graph, x), -1)[0], probs[0], new_carry
+        return (
+            jnp.min(q_values(agent.critic, critic_graph, x), -1)[0],
+            probs[0],
+            new_carry,
+        )
 
     def calculate_latent(fe, target_fe, observations, actions, dones, init_carries):
         """Zero-start replay unroll with detached burn-in and episode resets."""
         model, target_model = nnx.merge(fe_graph, fe), nnx.merge(fe_graph, target_fe)
         obs = jnp.swapaxes(obs_fn(observations), 0, 1)
         dones = jnp.swapaxes(dones, 0, 1)
-        enc = (encode_action(jnp.swapaxes(actions, 0, 1)) if use_prev_action else
-               jnp.zeros((*obs.shape[:2], 0), jnp.float32))
+        enc = (
+            encode_action(jnp.swapaxes(actions, 0, 1))
+            if use_prev_action
+            else jnp.zeros((*obs.shape[:2], 0), jnp.float32)
+        )
 
         def step(carries, inputs):
             carry, target_carry, pa = carries
             observation, done, action = inputs
             c, y = model(carry, observation, pa if use_prev_action else None)
-            tc, ty = target_model(target_carry, observation, pa if use_prev_action else None)
+            tc, ty = target_model(
+                target_carry, observation, pa if use_prev_action else None
+            )
             reset = done.astype(bool)[:, None]
-            return (jnp.where(reset, 0, c), jnp.where(reset, 0, tc),
-                    jnp.where(reset, 0, action)), (y, ty)
+            return (
+                jnp.where(reset, 0, c),
+                jnp.where(reset, 0, tc),
+                jnp.where(reset, 0, action),
+            ), (y, ty)
 
         initial = (init_carries, init_carries, jnp.zeros_like(enc[0]))
         bl = params.burn_in_length
-        burnt, _ = jax.lax.scan(step, initial, (obs[:bl], dones[:bl], enc[:bl]), unroll=8)
-        _, latent = jax.lax.scan(step, jax.lax.stop_gradient(burnt),
-                                 (obs[bl:], dones[bl:], enc[bl:]), unroll=8)
+        burnt, _ = jax.lax.scan(
+            step, initial, (obs[:bl], dones[:bl], enc[:bl]), unroll=8
+        )
+        _, latent = jax.lax.scan(
+            step,
+            jax.lax.stop_gradient(burnt),
+            (obs[bl:], dones[bl:], enc[bl:]),
+            unroll=8,
+        )
         return latent
 
     def flat(x):
         return x.reshape((-1, *x.shape[2:]))
 
-    def auxiliary_loss(q, tq, graph, lam, target_actor, latent, target_latent,
-                       actions, rewards, dones, ratios, masks):
+    def critic_retrace_target(tq, graph, lam, actor, latent, actions, rewards, dones,
+                              ratios, masks):
         shape = rewards.shape
-        v = value(target_actor, tq, graph, flat(target_latent), masks).reshape(shape)
-        target_taken = q_min(tq, graph, flat(target_latent), flat(actions)).reshape(shape)
-        targets = retrace_targets(target_taken, v, rewards, dones, ratios, params.gamma, lam)
-        q1, q2 = (a.reshape(shape) for a in q_both(q, graph, flat(latent), flat(actions)))
+        x, a = flat(latent), flat(actions)
+        v = value(actor, tq, graph, x, masks).reshape(shape)
+        taken = q_min(tq, graph, x, a).reshape(shape)
+        return jax.lax.stop_gradient(
+            retrace_targets(taken, v, rewards, dones, ratios, params.gamma, lam)
+        )
+
+    def auxiliary_loss(
+        q,
+        tq,
+        graph,
+        lam,
+        target_actor,
+        latent,
+        target_latent,
+        actions,
+        rewards,
+        dones,
+        ratios,
+        masks,
+    ):
+        shape = rewards.shape
+        targets = critic_retrace_target(
+            tq, graph, lam, target_actor, target_latent, actions, rewards, dones, ratios, masks
+        )
+        q1, q2 = (
+            a.reshape(shape) for a in q_both(q, graph, flat(latent), flat(actions))
+        )
         end = -params.lambda_truncation
-        targets = jax.lax.stop_gradient(targets)
         # Both twins regress independently. The minimum belongs only in targets.
-        loss = 0.5 * (optax.huber_loss(q1[:end], targets[:end]).mean()
-                      + optax.huber_loss(q2[:end], targets[:end]).mean())
-        return loss, {
-            f"lambda{lam}_loss": loss,
-            f"lambda{lam}_critic": jnp.minimum(q1, q2)[:end].mean(),
-            f"lambda{lam}_target": targets[:end].mean(),
-            f"lambda{lam}_twin_gap": jnp.abs(q1 - q2).mean(),
-        }
+        loss = 0.5 * (
+            optax.huber_loss(q1[:end], targets[:end]).mean()
+            + optax.huber_loss(q2[:end], targets[:end]).mean()
+        )
+        return (
+            loss,
+            targets[:end],
+            {
+                f"lambda{lam}_loss": loss,
+                f"lambda{lam}_critic": jnp.minimum(q1, q2)[:end].mean(),
+                f"lambda{lam}_target": targets[:end].mean(),
+                f"lambda{lam}_twin_gap": jnp.abs(q1 - q2).mean(),
+            },
+        )
 
     def loss_combined(fe, actor, critic, l1, l2, agent, key):
         # Keep the recorded runs' sampling PRNG split, even though exact action
@@ -369,49 +471,105 @@ def create_actor_critic(
         sample, _ = sample_sequences(agent.online_buffer, key_sample)
         data = sample.this_info
         latent, target_latent = calculate_latent(
-            fe, agent.feature_extractor_target, data[obs_key], data[action_key],
-            data[terminated_key], feature_extractor.initialize_carry(params.batch_size))
+            fe,
+            agent.feature_extractor_target,
+            data[obs_key],
+            data[action_key],
+            data[terminated_key],
+            feature_extractor.initialize_carry(params.batch_size),
+        )
         bl = params.burn_in_length
         actions, rewards, dones, behaviour = (
             jnp.swapaxes(data[k], 0, 1)[bl:]
-            for k in (action_key, reward_key, terminated_key, behaviour_key))
-        masks = (jnp.swapaxes(mask_fn(data[obs_key]), 0, 1)[bl:]
-                 if mask_fn is not None else None)
+            for k in (action_key, reward_key, terminated_key, behaviour_key)
+        )
+        masks = (
+            jnp.swapaxes(mask_fn(data[obs_key]), 0, 1)[bl:]
+            if mask_fn is not None
+            else None
+        )
         masks_flat = flat(masks) if masks is not None else None
-        actor_latent = (jax.lax.stop_gradient(flat(latent))
-                        if feature_extractor.carry_dim else flat(latent))
+        actor_latent = (
+            jax.lax.stop_gradient(flat(latent))
+            if feature_extractor.carry_dim
+            else flat(latent)
+        )
         probs, log_probs = policy(actor, actor_latent, masks_flat)
-        actor_q = jnp.min(q_values(jax.lax.stop_gradient(critic), critic_graph, actor_latent), -1)
+        actor_q = jnp.min(
+            q_values(jax.lax.stop_gradient(critic), critic_graph, actor_latent), -1
+        )
         entropy = -(probs * log_probs).sum(-1)
         expected_q = (probs * actor_q).sum(-1)
         v = expected_q + params.alpha * entropy
         actor_loss = -v.mean()
-        next_v = value(agent.actor_target, agent.critic_target, critic_graph,
-                       flat(target_latent[1:]), flat(masks[1:]) if masks is not None else None)
+        next_v = value(
+            agent.actor_target,
+            agent.critic_target,
+            critic_graph,
+            flat(target_latent[1:]),
+            flat(masks[1:]) if masks is not None else None,
+        )
         target = jax.lax.stop_gradient(
-            rewards[:-1].reshape(-1) + params.gamma * (1 - dones[:-1].reshape(-1)) * next_v)
+            rewards[:-1].reshape(-1)
+            + params.gamma * (1 - dones[:-1].reshape(-1)) * next_v
+        )
         q1, q2 = q_both(critic, critic_graph, flat(latent[:-1]), flat(actions[:-1]))
         critic_loss = 0.5 * (((q1 - target) ** 2).mean() + ((q2 - target) ** 2).mean())
         loss = actor_loss + critic_loss
-        metrics = {"q": expected_q.mean(), "entropy": entropy.mean(), "v": v.mean(),
-                   "actor_loss": actor_loss, "critic_loss": critic_loss,
-                   "target_q": target.mean(), "alpha": jnp.asarray(params.alpha)}
-        if approximate_lambda:
+        metrics = {
+            "q": expected_q.mean(),
+            "entropy": entropy.mean(),
+            "v": v.mean(),
+            "actor_loss": actor_loss,
+            "critic_loss": critic_loss,
+            "target_q": target.mean(),
+            "alpha": jnp.asarray(params.alpha),
+        }
+        if approximate_lambda or task_critic_discrepancy:
             ratios = get_importance_ratios(
-                agent.actor_target, flat(target_latent), flat(actions),
-                behaviour.reshape(-1), masks_flat).reshape(behaviour.shape)
+                agent.actor_target,
+                flat(target_latent),
+                flat(actions),
+                behaviour.reshape(-1),
+                masks_flat,
+            ).reshape(behaviour.shape)
+        end = -params.lambda_truncation
+        if task_critic_discrepancy:
+            targets = critic_retrace_target(
+                agent.critic_target, critic_graph, params.lambda2, agent.actor_target,
+                target_latent, actions, rewards, dones, ratios, masks_flat,
+            )[:end]
+            discrepancy_critic, discrepancy_graph = critic, critic_graph
+        elif approximate_lambda:
             for q, tq, graph, lam in (
                 (l1, agent.lambda1_critic_target, l1_graph, params.lambda1),
                 (l2, agent.lambda2_critic_target, l2_graph, params.lambda2),
             ):
-                aux_loss, aux_metrics = auxiliary_loss(
-                    q, tq, graph, lam, agent.actor_target, latent, target_latent,
-                    actions, rewards, dones, ratios, masks_flat)
+                aux_loss, targets, aux_metrics = auxiliary_loss(
+                    q,
+                    tq,
+                    graph,
+                    lam,
+                    agent.actor_target,
+                    latent,
+                    target_latent,
+                    actions,
+                    rewards,
+                    dones,
+                    ratios,
+                    masks_flat,
+                )
                 loss += aux_loss
                 metrics.update(aux_metrics)
-            d = (q_min(jax.lax.stop_gradient(l1), l1_graph, flat(latent[:-1]), flat(actions[:-1]))
-                 - q_min(jax.lax.stop_gradient(l2), l2_graph, flat(latent[:-1]), flat(actions[:-1])))
-            ld = (d ** 2).mean()
+            discrepancy_critic, discrepancy_graph = l1, l1_graph
+        if approximate_lambda or task_critic_discrepancy:
+            d = q_min(
+                jax.lax.stop_gradient(discrepancy_critic),
+                discrepancy_graph,
+                flat(latent[:end]),
+                flat(actions[:end]),
+            ) - targets.reshape(-1)
+            ld = (d**2).mean()
             metrics.update(ld_loss=ld, ld_mean=d.mean(), ld_std=d.std())
             loss += params.lambda_coef * ld
         return loss, metrics
@@ -420,9 +578,12 @@ def create_actor_critic(
     def update_step(agent, key):
         networks = agent[:5]
         grads, metrics = jax.grad(loss_combined, argnums=(0, 1, 2, 3, 4), has_aux=True)(
-            *networks, agent, key)
+            *networks, agent, key
+        )
         new_networks, new_opts = [], []
-        for opt, grad, network, opt_state in zip(optimizers, grads, networks, agent[10:15]):
+        for opt, grad, network, opt_state in zip(
+            optimizers, grads, networks, agent[10:15]
+        ):
             if network is None:
                 new_networks.append(None)
                 new_opts.append(None)
@@ -430,25 +591,51 @@ def create_actor_critic(
                 updates, new_opt = opt.update(grad, opt_state)
                 new_networks.append(optax.apply_updates(network, updates))
                 new_opts.append(new_opt)
-        targets = jax.tree.map(lambda old, new: (1 - params.tau) * old + params.tau * new,
-                               tuple(agent[5:10]), tuple(new_networks))
-        return AgentState(*new_networks, *targets, *new_opts,
-                          agent.online_buffer, agent.update_step + 1), metrics
+        targets = jax.tree.map(
+            lambda old, new: (1 - params.tau) * old + params.tau * new,
+            tuple(agent[5:10]),
+            tuple(new_networks),
+        )
+        return (
+            AgentState(
+                *new_networks,
+                *targets,
+                *new_opts,
+                agent.online_buffer,
+                agent.update_step + 1,
+            ),
+            metrics,
+        )
 
     def train_unrolled(agent, env, env_params, env_state, carry, prev_action, key):
         """Collect and update; thread rollout history across calls explicitly."""
+
         def step(scan_carry, _):
             agent, es, memory, pa, key = scan_carry
             _, next_key, env_key, update_key = jax.random.split(key, 4)
             ak, ek = jax.random.split(env_key)
             obs = env.get_obs(es, env_params)
-            action, memory, prob = predict(agent, obs, memory, ak, return_prob=True,
-                                           prev_action=pa if use_prev_action else None)
-            _, es, reward, done, _ = env.step(ek, es, action.astype(jnp.int32), env_params)
-            transition = {obs_key: obs, action_key: jnp.atleast_1d(action),
-                          reward_key: jnp.asarray(reward, jnp.float32),
-                          terminated_key: jnp.asarray(done, jnp.float32), behaviour_key: prob}
-            agent = agent._replace(online_buffer=buffer_fns.add(agent.online_buffer, transition, done))
+            action, memory, prob = predict(
+                agent,
+                obs,
+                memory,
+                ak,
+                return_prob=True,
+                prev_action=pa if use_prev_action else None,
+            )
+            _, es, reward, done, _ = env.step(
+                ek, es, action.astype(jnp.int32), env_params
+            )
+            transition = {
+                obs_key: obs,
+                action_key: jnp.atleast_1d(action),
+                reward_key: jnp.asarray(reward, jnp.float32),
+                terminated_key: jnp.asarray(done, jnp.float32),
+                behaviour_key: prob,
+            }
+            agent = agent._replace(
+                online_buffer=buffer_fns.add(agent.online_buffer, transition, done)
+            )
             memory = jnp.where(done, jnp.zeros_like(memory), memory)
             pa = encode_action(jnp.atleast_1d(action)) if use_prev_action else pa
             pa = jnp.where(done, jnp.zeros_like(pa), pa)
@@ -456,7 +643,8 @@ def create_actor_critic(
             return (agent, es, memory, pa, next_key), metrics
 
         (agent, es, carry, pa, _), metrics = jax.lax.scan(
-            step, (agent, env_state, carry, prev_action, key), length=train_steps)
+            step, (agent, env_state, carry, prev_action, key), length=train_steps
+        )
         return agent, es, carry, pa, jax.tree.map(lambda x: x.mean(), metrics)
 
     @partial(jax.jit, static_argnames=["env", "n_steps"])
@@ -467,7 +655,9 @@ def create_actor_critic(
         protocol. Callers reset the environment before policy-driven training.
         """
         if not window < n_steps <= params.online_buffer_size:
-            raise ValueError("prefill steps must exceed the replay window and fit the buffer")
+            raise ValueError(
+                "prefill steps must exceed the replay window and fit the buffer"
+            )
 
         def step(carry, idx):
             agent, es, key = carry
@@ -483,18 +673,36 @@ def create_actor_critic(
                 prob = 1 / legal.sum().astype(jnp.float32)
             _, es, reward, done, _ = env.step(ek, es, action, env_params)
             terminated = done | (idx == n_steps - 1)
-            transition = {obs_key: obs, action_key: jnp.atleast_1d(action).astype(jnp.float32),
-                          reward_key: jnp.asarray(reward, jnp.float32),
-                          terminated_key: jnp.asarray(terminated, jnp.float32), behaviour_key: prob}
-            agent = agent._replace(online_buffer=buffer_fns.add(
-                agent.online_buffer, transition, terminated))
+            transition = {
+                obs_key: obs,
+                action_key: jnp.atleast_1d(action).astype(jnp.float32),
+                reward_key: jnp.asarray(reward, jnp.float32),
+                terminated_key: jnp.asarray(terminated, jnp.float32),
+                behaviour_key: prob,
+            }
+            agent = agent._replace(
+                online_buffer=buffer_fns.add(
+                    agent.online_buffer, transition, terminated
+                )
+            )
             return (agent, es, key), None
 
-        (agent, es, _), _ = jax.lax.scan(step, (agent, env_state, key), jnp.arange(n_steps))
+        (agent, es, _), _ = jax.lax.scan(
+            step, (agent, env_state, key), jnp.arange(n_steps)
+        )
         return agent, es
 
     fns = AgentFunctions(predict, prefill_buffer, train_unrolled, encode_action)
     if debug:
-        return state, fns, DebugFunctions(get_importance_ratios, calculate_latent,
-                                          predict_qpi, loss_combined, update_step)
+        return (
+            state,
+            fns,
+            DebugFunctions(
+                get_importance_ratios,
+                calculate_latent,
+                predict_qpi,
+                loss_combined,
+                update_step,
+            ),
+        )
     return state, fns

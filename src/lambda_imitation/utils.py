@@ -172,6 +172,7 @@ def create_actor_critic_from_env(
     lambda2_critic_dims=(256, 256),
     train_steps=1000,
     approximate_lambda=True,
+    task_critic_discrepancy=False,
     critic_layer_norm=False,
     obs_fn=lambda obs: obs,
     mask_fn=None,
@@ -195,4 +196,5 @@ def create_actor_critic_from_env(
         train_steps=train_steps, actor_dims=actor_dims, critic_dims=critic_dims,
         lambda1_critic_dims=lambda1_critic_dims, lambda2_critic_dims=lambda2_critic_dims,
         approximate_lambda=approximate_lambda, use_prev_action=use_prev_action,
+        task_critic_discrepancy=task_critic_discrepancy,
         critic_layer_norm=critic_layer_norm, obs_fn=obs_fn, mask_fn=mask_fn, debug=debug)

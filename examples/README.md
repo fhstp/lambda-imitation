@@ -11,6 +11,10 @@ unknown flags and unknown sweep parameters are errors.
 - `--method critics`: add both auxiliary Retrace critics, with discrepancy
   coefficient zero.
 - `--method ld`: add both critics and the squared discrepancy objective.
+- `--method task-ld`: no auxiliary critics. Compare the minimum task-Q
+  prediction with a λ₂ Retrace target built from the target task critic.
+  The squared error uses the learning window only and trains the shared
+  features, not the task-Q heads directly.
 
 Auxiliary regression uses **Huber loss with threshold 1**. The task critic and
 discrepancy use squared error. Uniform replay, reward-only critic backups,

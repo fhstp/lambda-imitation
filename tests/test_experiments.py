@@ -28,12 +28,11 @@ def test_removed_flags_are_rejected(module, flag):
         common.parse_args(module.parser(), [flag])
 
 
-@pytest.mark.parametrize("method,auxiliary,coef", [("ac", False, 0), ("critics", True, 0), ("ld", True, 0.2)])
-def test_method_configuration(method, auxiliary, coef):
+@pytest.mark.parametrize("method,coef", [("ac", 0), ("critics", 0), ("ld", 0.2), ("task-ld", 0.2)])
+def test_method_configuration(method, coef):
     p = battleship.parser()
     args = common.parse_args(p, ["--method", method, "--lambda_coef=0.2"])
     common.validate_args(p, args)
-    assert (args.method != "ac") == auxiliary
     assert args.lambda_coef == coef
 
 
